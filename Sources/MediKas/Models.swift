@@ -44,6 +44,8 @@ struct BusinessSettings: Codable, Equatable {
     var archiveByMonth = false
     /// Huisstijl van de factuur (sjabloon, kleuren, lettertypen, patroon).
     var style = InvoiceStyle()
+    /// Standaardteksten (onderwerp en tekst) voor de e-mails.
+    var emails = EmailTemplates()
 
     init() {}
 
@@ -78,6 +80,7 @@ struct BusinessSettings: Codable, Equatable {
         archivePDFs = c.value(.archivePDFs, d.archivePDFs)
         archiveByMonth = c.value(.archiveByMonth, d.archiveByMonth)
         style = c.value(.style, d.style)
+        emails = c.value(.emails, d.emails)
     }
 
     var isIncomplete: Bool { practiceName.isEmpty || ownerName.isEmpty || iban.isEmpty || defaultHourlyRate == 0 }

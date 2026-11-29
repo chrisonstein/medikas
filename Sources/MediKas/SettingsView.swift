@@ -10,6 +10,8 @@ struct SettingsView: View {
                 .tabItem { Label("Bedrijf", systemImage: "person.crop.rectangle") }
             InvoicingSettingsTab().frame(width: 660, height: 640)
                 .tabItem { Label("Facturatie", systemImage: "doc.text") }
+            EmailSettingsTab().frame(width: 660, height: 640)
+                .tabItem { Label("E-mail", systemImage: "envelope") }
             BrandSettingsTab().frame(width: 1060, height: 780)
                 .tabItem { Label("Huisstijl", systemImage: "swatchpalette") }
             StorageSettingsTab().frame(width: 660, height: 640)
@@ -106,6 +108,112 @@ struct InvoicingSettingsTab: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.visible)
+    }
+}
+
+// MARK: - E-mail
+
+struct EmailSettingsTab: View {
+    @EnvironmentObject var store: Store
+    @Local private var kind: EmailKind = .invoice
+    @Local private var copied: EmailPlaceholder? = nil
+
+    private var template: Binding<EmailTemplate> { $store.data.settings.emails[kind] }
+    private var isStandard: Bool { store.data.settings.emails[kind] == EmailTemplates.standard(kind) }
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Soort e-mail", selection: $kind) {
+                    ForEach(EmailKind.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                Text(kind.explanation).font(.callout).foregroundStyle(.secondary)
+            }
+
+            Section {
+                TextField("Onderwerp", text: template.subject)
+                TextEditor(text: template.body)
+                    .font(.body)
+                    .frame(minHeight: 170)
+                    .scrollContentBackground(.hidden)
+                HStack {
+                    Spacer()
+                    Button("Standaardtekst herstellen") { store.data.settings.emails[kind] = EmailTemplates.standard(kind) }
+                        .disabled(isStandard)
+                }
+            } header: {
+                Text("Tekst")
+            }
+
+            Section {
+                ForEach(kind.placeholders) { p in
+                    LabeledContent {
+                        Button(copied == p ? "Gekopieerd" : "Kopieer") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(p.rawValue, forType: .string)
+                            copied = p
+                        }
+                        .controlSize(.small)
+                    } label: {
+                        Text(p.rawValue).font(.callout.monospaced()).textSelection(.enabled)
+                        Text(p.help).font(.caption)
+                    }
+                }
+            } header: {
+                Text("Invulvelden")
+            } footer: {
+                Text("Deze worden bij het mailen vervangen door de gegevens van de factuur. Een leeg veld verdwijnt vanzelf, net als lege haakjes eromheen.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("Voorbeeld") {
+                let text = EmailText.compose(kind, invoice: example, original: exampleOriginal, credit: exampleCredit,
+                                             settings: store.data.settings)
+                LabeledContent("Onderwerp") { Text(text.subject).textSelection(.enabled) }
+                Text(text.body)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.visible)
+        .onChange(of: kind) { copied = nil }
+    }
+
+    // Verzonnen factuur voor het voorbeeld; raakt de echte gegevens niet.
+    private var exampleOriginal: Invoice? {
+        guard kind == .correction else { return nil }
+        var i = Invoice(); i.number = numbered(-2); return i
+    }
+    private var exampleCredit: Invoice? {
+        guard kind == .correction else { return nil }
+        var i = Invoice(); i.number = numbered(-1); i.kind = .credit; return i
+    }
+    private var example: Invoice {
+        let s = store.data.settings
+        var i = Invoice()
+        i.number = numbered(0)
+        i.kind = kind == .credit ? .credit : .normal
+        i.relatedNumber = kind == .credit ? numbered(-1) : ""
+        i.billTo.name = "Huisartsenpraktijk Voorbeeld"
+        i.billTo.contactPerson = "Henk"
+        let month = Date().startOfDay.adding(days: -30)
+        i.kmRate = s.defaultKmRate
+        i.lines = (0..<3).map { n in
+            var l = WorkLine(); l.date = month.adding(days: n); l.hours = 8
+            l.hourlyRate = s.defaultHourlyRate == 0 ? 100 : s.defaultHourlyRate; l.commuteKm = 40; return l
+        }
+        i.dueDate = i.date.adding(days: s.paymentTermDays)
+        return i
+    }
+    private func numbered(_ offset: Int) -> String {
+        let next = store.nextInvoiceNumber(for: Date())
+        guard offset != 0, let dash = next.lastIndex(of: "-"), let n = Int(next[next.index(after: dash)...]) else { return next }
+        let width = next.distance(from: next.index(after: dash), to: next.endIndex)
+        return next[...dash] + String(format: "%0\(width)d", max(1, n + offset))
     }
 }
 

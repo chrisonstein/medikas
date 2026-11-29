@@ -571,29 +571,11 @@ enum InvoicePDF {
         let original = store.invoice(invoice.replacesInvoiceID)
         let credit = store.invoice(original?.creditedByID)
         let creditURL = credit.flatMap { writeTemp($0, store: store) }
-        let s = store.data.settings
         if !invoice.billTo.email.isEmpty { service.recipients = [invoice.billTo.email] }
-        service.subject = "Factuur \(invoice.number) – \(s.displayName)"
-        let greeting = invoice.billTo.contactPerson.isEmpty ? "Beste collega's," : "Beste \(invoice.billTo.contactPerson),"
-        let intro: String
-        if invoice.isCredit {
-            service.subject = "Creditfactuur \(invoice.number) – \(s.displayName)"
-            intro = "Hierbij stuur ik creditfactuur \(invoice.number), waarmee factuur \(invoice.relatedNumber) volledig wordt gecrediteerd. U hoeft hiervoor niets te betalen."
-        } else if let original, let credit, creditURL != nil {
-            intro = "Factuur \(original.number) bevatte een fout. Daarom stuur ik creditfactuur \(credit.number), die factuur \(original.number) ongedaan maakt, en de gecorrigeerde factuur \(invoice.number). Het totaalbedrag van de nieuwe factuur is \(invoice.total.euro), te voldoen vóór \(invoice.dueDate.long). Excuses voor het ongemak."
-        } else {
-            intro = "Hierbij stuur ik de factuur \(invoice.number) voor de waarneming\(invoice.periodText.isEmpty ? "" : " (\(invoice.periodText))"). Het totaalbedrag is \(invoice.total.euro), te voldoen vóór \(invoice.dueDate.long)."
-        }
-        let body = """
-        \(greeting)
-
-        \(intro)
-
-        Met vriendelijke groet,
-
-        \(s.ownerName.isEmpty ? s.practiceName : s.ownerName)
-        \(s.tradeName.isEmpty ? "" : s.tradeName)
-        """
+        let kind: EmailKind = invoice.isCredit ? .credit : (original != nil && credit != nil && creditURL != nil ? .correction : .invoice)
+        let text = EmailText.compose(kind, invoice: invoice, original: original, credit: credit, settings: store.data.settings)
+        service.subject = text.subject
+        let body = text.body
         service.perform(withItems: [body] + [creditURL, url].compactMap { $0 })
         if let credit, creditURL != nil { store.markSent(credit.id) }
         store.markSent(invoice.id)

@@ -42,6 +42,7 @@ enum Demo {
         }
         if let i = args.firstIndex(of: "--selftest-correction"), i + 1 < args.count { selfTestCorrection(pdfDir: args[i + 1]) }
         if args.contains("--selftest-import") { selfTestImport() }
+        if args.contains("--selftest-email") { selfTestEmail() }
         guard let i = args.firstIndex(of: "--demo-pdf"), i + 1 < args.count else { return }
         let count = (i + 2 < args.count ? Int(args[i + 2]) : nil) ?? 12
 
@@ -478,6 +479,60 @@ enum Demo {
     }
 
     /// Test van corrigeren: creditfactuur + nieuwe factuur, koppelingen, statussen, cijfers, verwijderen, versies.
+    @MainActor static func selfTestEmail() {
+        var failures = 0
+        func check(_ ok: Bool, _ what: String) { print((ok ? "OK   " : "FOUT ") + what); if !ok { failures += 1 } }
+        var s = BusinessSettings()
+        s.ownerName = "A. Arts"; s.tradeName = "Waarneming Arts"; s.practiceName = "Arts BV"
+        var inv = Invoice()
+        inv.number = "2026-007"; inv.billTo.contactPerson = "dr. Jansen"
+        var line = WorkLine(); line.date = DateField.parse("3-3-2026")!; line.hours = 8; line.hourlyRate = 100
+        inv.lines = [line]; inv.dueDate = DateField.parse("2-4-2026")!
+
+        // Standaardtekst = de oude, vaste tekst
+        let t = EmailText.compose(.invoice, invoice: inv, settings: s)
+        check(t.subject == "Factuur 2026-007 – Waarneming Arts", "onderwerp factuur: \(t.subject)")
+        let expected = """
+        Beste dr. Jansen,
+
+        Hierbij stuur ik de factuur 2026-007 voor de waarneming (\(inv.periodText)). Het totaalbedrag is \(inv.total.euro), te voldoen vóór \(inv.dueDate.long).
+
+        Met vriendelijke groet,
+
+        A. Arts
+        Waarneming Arts
+        """
+        check(t.body == expected, "tekst factuur gelijk aan de oude tekst")
+
+        // Lege periode en handelsnaam: geen "()" en geen lege regel aan het eind
+        var bare = inv; bare.lines = []; bare.billTo.contactPerson = ""
+        var s2 = s; s2.tradeName = ""
+        let b = EmailText.compose(.invoice, invoice: bare, settings: s2).body
+        check(b.hasPrefix("Beste collega's,") && b.contains("voor de waarneming. Het") && b.hasSuffix("A. Arts"), "lege velden netjes weg")
+
+        var credit = Invoice(); credit.number = "2026-008"; credit.kind = .credit; credit.relatedNumber = "2026-007"
+        let c = EmailText.compose(.credit, invoice: credit, settings: s)
+        check(c.subject == "Creditfactuur 2026-008 – Waarneming Arts" && c.body.contains("waarmee factuur 2026-007 volledig"), "creditfactuur")
+
+        var fixed = inv; fixed.number = "2026-009"
+        let k = EmailText.compose(.correction, invoice: fixed, original: inv, credit: credit, settings: s)
+        check(k.body.contains("Factuur 2026-007 bevatte een fout. Daarom stuur ik creditfactuur 2026-008") && k.body.contains("gecorrigeerde factuur 2026-009"), "correctie")
+
+        // Eigen tekst
+        s.emails[.invoice] = EmailTemplate(subject: "Nota {FACTUUR} van {PRAKTIJK}", body: "Hoi {CONTACTPERSOON}, {BEDRAG} graag.")
+        let own = EmailText.compose(.invoice, invoice: inv, settings: s)
+        check(own.subject == "Nota 2026-007 van Naamloze praktijk" && own.body == "Hoi dr. Jansen, \(inv.total.euro) graag.", "eigen tekst: \(own.body)")
+
+        // Opslaan/laden, en oude gegevens zonder e-mailteksten krijgen de standaard
+        let round = try? JSONDecoder().decode(BusinessSettings.self, from: JSONEncoder().encode(s))
+        check(round?.emails == s.emails, "eigen teksten blijven bewaard")
+        let old = try? JSONDecoder().decode(BusinessSettings.self, from: Data(#"{"ownerName":"X"}"#.utf8))
+        check(old?.emails == EmailTemplates(), "oud databestand krijgt standaardteksten")
+
+        print(failures == 0 ? "Alles OK" : "\(failures) fout(en)")
+        exit(failures == 0 ? 0 : 1)
+    }
+
     @MainActor static func selfTestCorrection(pdfDir: String) {
         setvbuf(stdout, nil, _IONBF, 0)
         let store = Store(loadAsync: false)
