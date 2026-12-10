@@ -53,9 +53,14 @@ struct MediKasApp: App {
             }
             CommandGroup(after: .importExport) {
                 Button("Importeer bestaande factuur…") {
-                    store.startImport(for: store.sidebar == .praktijken ? store.client(store.selectedClientID) : nil)
+                    store.startImport(for: store.sidebar?.clientKind != nil ? store.client(store.selectedClientID) : nil)
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
+                Button("Importeer aankoopfacturen…") {
+                    store.sidebar = .uitgaven
+                    store.importExpenses()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
                 Divider()
                 Button("Maak back-up") { store.backupNow() }.disabled(store.backupDestination == nil)
                 Button("Bewaar back-up als…") { store.saveBackupAs() }
@@ -99,9 +104,9 @@ struct ContentView: View {
         // Nieuwe accentkleur: views opnieuw opbouwen zodat alles de nieuwe kleur pakt
         .id(theme.accentChoice)
         .onAppear { store.undoManager = undoManager }
-        // Naar ‘Praktijken’ gaan vanaf een andere pagina = altijd het overzicht
+        // Naar ‘Praktijken’ of ‘Spoedposten’ gaan vanaf een andere pagina = altijd het overzicht
         .onChange(of: store.sidebar) { old, new in
-            if new == .praktijken && old != .praktijken { store.selectedClientID = nil }
+            if new?.clientKind != nil && old != new { store.selectedClientID = nil }
         }
         .onChange(of: undoManager) { _, um in store.undoManager = um }
     }
@@ -115,8 +120,12 @@ struct ContentView: View {
                     row(.overzicht)
                     row(.facturen, badge: overdueCount)
                     row(.betalingen)
+                    row(.uitgaven, badge: store.data.expenses.filter(\.needsReview).count)
                 }
-                Section("Relaties") { row(.praktijken) }
+                Section("Relaties") {
+                    row(.praktijken)
+                    row(.spoedposten)
+                }
                 Section("Inzicht") { row(.statistieken) }
             }
             .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 260)
@@ -126,14 +135,16 @@ struct ContentView: View {
             Group {
             if store.isLoadingData {
                 // Laadtoestand in de vorm van de pagina (nooit een lege toestand tonen tijdens het laden)
-                LoadingState(layout: page == .facturen || page == .betalingen ? .table : (page == .praktijken ? .form : .dashboard))
+                LoadingState(layout: [.facturen, .betalingen, .uitgaven].contains(page) ? .table : (page.clientKind != nil ? .form : .dashboard))
                     .navigationTitle(page.rawValue)
             } else {
                 switch page {
                 case .overzicht: DashboardView()
                 case .facturen: InvoicesView()
                 case .betalingen: PaymentsView()
-                case .praktijken: ClientsView()
+                case .uitgaven: ExpensesView()
+                case .praktijken: ClientsView(kind: .praktijk)
+                case .spoedposten: ClientsView(kind: .spoedpost)
                 case .statistieken: StatsView()
                 }
             }
@@ -147,6 +158,9 @@ struct ContentView: View {
         }
         .sheet(item: $store.paymentInvoice) { invoice in
             PaymentSheet(invoice: invoice)
+        }
+        .sheet(item: $store.editingExpense) { expense in
+            ExpenseEditorView(draft: expense, isNew: !store.isSaved(expense))
         }
     }
 

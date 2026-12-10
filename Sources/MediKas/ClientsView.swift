@@ -33,40 +33,42 @@ struct ClientSummary {
 
 struct ClientsView: View {
     @EnvironmentObject var store: Store
+    let kind: ClientKind
 
     var body: some View {
         Group {
-            if let id = store.selectedClientID, store.client(id) != nil {
+            if let id = store.selectedClientID, let c = store.client(id), c.kind == kind {
                 ClientPage(clientID: id)
                     .id(id)
                     .transition(.opacity)
             } else {
-                ClientsOverview()
+                ClientsOverview(kind: kind)
+                    .id(kind)
                     .transition(.opacity)
             }
         }
         .animation(.easeOut(duration: 0.18), value: store.selectedClientID)
-        .navigationTitle("Praktijken")
+        .navigationTitle(kind.plural)
         .confirmationDialog(dialogTitle, isPresented: Binding(get: { store.clientToDelete != nil },
                                                               set: { if !$0 { store.clientToDelete = nil } }),
                             titleVisibility: .visible, presenting: store.clientToDelete) { client in
             switch store.removal(for: client) {
             case .delete:
-                Button("Verwijder praktijk", role: .destructive) { store.deleteClient(client) }
+                Button("Verwijder \(client.kind.label.lowercased())", role: .destructive) { store.deleteClient(client) }
             case .deleteWithConcepts(let n):
-                Button("Verwijder praktijk en \(n) concept\(n == 1 ? "" : "en")", role: .destructive) { store.deleteClient(client) }
+                Button("Verwijder \(client.kind.label.lowercased()) en \(n) concept\(n == 1 ? "" : "en")", role: .destructive) { store.deleteClient(client) }
             case .archiveOnly:
-                if !client.archived { Button("Archiveer praktijk") { store.setArchived(client, true) } }
+                if !client.archived { Button("Archiveer \(client.kind.label.lowercased())") { store.setArchived(client, true) } }
             }
             Button("Annuleer", role: .cancel) {}
         } message: { client in
             switch store.removal(for: client) {
             case .delete:
-                Text("Er zijn geen facturen aan deze praktijk gekoppeld. Je kunt dit ongedaan maken met ⌘Z.")
+                Text("Er zijn geen facturen aan deze \(client.kind.label.lowercased()) gekoppeld. Je kunt dit ongedaan maken met ⌘Z.")
             case .deleteWithConcepts(let n):
-                Text("Er \(n == 1 ? "is 1 concept" : "zijn \(n) concepten") voor deze praktijk, maar nog geen verstuurde facturen. Die worden ook verwijderd. Je kunt dit ongedaan maken met ⌘Z.")
+                Text("Er \(n == 1 ? "is 1 concept" : "zijn \(n) concepten") voor deze \(client.kind.label.lowercased()), maar nog geen verstuurde facturen. Die worden ook verwijderd. Je kunt dit ongedaan maken met ⌘Z.")
             case .archiveOnly(let sent):
-                Text("Deze praktijk heeft \(sent) verstuurde factu\(sent == 1 ? "ur" : "ren"). Die moet je 7 jaar bewaren, dus de praktijk kan niet worden verwijderd. \(client.archived ? "Hij is al gearchiveerd." : "Archiveer hem: hij verdwijnt dan uit de lijsten, maar blijft op de facturen staan.")")
+                Text("Deze praktijk heeft \(sent) verstuurde factu\(sent == 1 ? "ur" : "ren"). Die moet je 7 jaar bewaren, dus de \(client.kind.label.lowercased()) kan niet worden verwijderd. \(client.archived ? "Hij is al gearchiveerd." : "Archiveer hem: hij verdwijnt dan uit de lijsten, maar blijft op de facturen staan.")")
             }
         }
     }
@@ -91,11 +93,17 @@ private enum ClientCol {
 
 struct ClientsOverview: View {
     @EnvironmentObject var store: Store
+    let kind: ClientKind
     @Local private var scope: ClientScope = .actief
     @Local private var search = ""
 
+    init(kind: ClientKind) { self.kind = kind }
+
+    private var ofKind: [Client] { store.data.clients.filter { $0.kind == kind } }
+    private var noun: String { kind.label.lowercased() }
+
     private var clients: [Client] {
-        store.data.clients
+        ofKind
             .filter { scope == .archief ? $0.archived : !$0.archived }
             .filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.city.localizedCaseInsensitiveContains(search) }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -106,24 +114,27 @@ struct ClientsOverview: View {
         let year = String(Date().year)
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                PageHeader("Praktijken",
-                           subtitle: "\(store.activeClients.count) actief · \(store.sentInvoices.filter { $0.date.year == Date().year }.sum(\.total).euro) gefactureerd in \(year)") {
-                    PrimaryToolbarButton(title: "Nieuwe praktijk", icon: "plus", shortcut: "⇧⌘N") {
-                        store.selectedClientID = store.addClient().id
+                let ids = Set(ofKind.map(\.id))
+                PageHeader(kind.plural,
+                           subtitle: "\(store.activeClients(kind).count) actief · \(store.sentInvoices.filter { $0.date.year == Date().year && ids.contains($0.clientID ?? $0.billTo.id) }.sum(\.total).euro) gefactureerd in \(year)") {
+                    PrimaryToolbarButton(title: "Nieuwe \(noun)", icon: "plus", shortcut: kind == .praktijk ? "⇧⌘N" : nil) {
+                        store.selectedClientID = store.addClient(kind: kind).id
                     }
                 }
                 .padding(.bottom, 8)
 
-                if store.data.clients.isEmpty {
-                    EmptyState(icon: "cross.case", title: "Nog geen praktijken",
-                               message: "Voeg de praktijken toe waar je waarneemt. Adres en tarieven worden dan automatisch op elke factuur ingevuld.",
-                               primary: ("Praktijk toevoegen", { store.selectedClientID = store.addClient().id }))
+                if ofKind.isEmpty {
+                    EmptyState(icon: kind.icon, title: "Nog geen \(kind.plural.lowercased())",
+                               message: kind == .praktijk
+                                ? "Voeg de praktijken toe waar je waarneemt. Adres en tarieven worden dan automatisch op elke factuur ingevuld."
+                                : "Voeg de spoedposten (huisartsenposten) toe waar je diensten doet. Importeer daarna de facturen die je al hebt verstuurd; ze tellen apart mee in de statistieken.",
+                               primary: ("\(kind.label) toevoegen", { store.selectedClientID = store.addClient(kind: kind).id }))
                         .card()
                 } else {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 12) {
                             ChipPicker(options: ClientScope.allCases, selection: $scope) { s in
-                                let n = store.data.clients.filter { s == .archief ? $0.archived : !$0.archived }.count
+                                let n = ofKind.filter { s == .archief ? $0.archived : !$0.archived }.count
                                 return "\(s.rawValue) \(n)"
                             }
                             Spacer(minLength: 8)
@@ -136,8 +147,8 @@ struct ClientsOverview: View {
                                 EmptyState(icon: "magnifyingglass", title: "Niets gevonden voor ‘\(search)’",
                                            message: "Zoek op naam of plaats.", primary: ("Wis zoekopdracht", { search = "" }), compact: true)
                             } else {
-                                EmptyState(icon: "archivebox", title: scope == .archief ? "Geen gearchiveerde praktijken" : "Geen actieve praktijken",
-                                           message: scope == .archief ? "Praktijken die je archiveert, staan hier." : "Alle praktijken zijn gearchiveerd.",
+                                EmptyState(icon: "archivebox", title: scope == .archief ? "Geen gearchiveerde \(kind.plural.lowercased())" : "Geen actieve \(kind.plural.lowercased())",
+                                           message: scope == .archief ? "\(kind.plural) die je archiveert, staan hier." : "Alle \(kind.plural.lowercased()) zijn gearchiveerd.",
                                            compact: true)
                             }
                         } else {
@@ -159,7 +170,7 @@ struct ClientsOverview: View {
 
     private func header(_ year: String) -> some View {
         HStack(spacing: 12) {
-            Text("Praktijk").frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
+            Text(kind.label).frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
             Text("Plaats").frame(width: ClientCol.city, alignment: .leading)
             Text("Facturen").frame(width: ClientCol.count, alignment: .trailing)
             Text("Gefactureerd \(year)").frame(width: ClientCol.money, alignment: .trailing)
@@ -214,7 +225,7 @@ struct ClientListRow: View {
         .contextMenu { ClientActions(client: client) }
         .help("Open \(client.displayName)")
         .accessibilityLabel("\(client.displayName), \(client.city), \(s.invoiceCount) facturen, \(s.outstanding.euro) openstaand")
-        .accessibilityHint("Opent de praktijk")
+        .accessibilityHint("Opent de \(client.kind.label.lowercased())")
     }
 }
 
@@ -242,18 +253,18 @@ struct ClientPage: View {
             VStack(alignment: .leading, spacing: 16) {
                 // Terug naar het overzicht (ook ⌘[)
                 Button { store.selectedClientID = nil } label: {
-                    Label("Praktijken", systemImage: "chevron.left").labelStyle(.titleAndIcon)
+                    Label(c.kind.plural, systemImage: "chevron.left").labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(.link)
                 .keyboardShortcut("[", modifiers: .command)
-                .help("Terug naar alle praktijken (⌘[)")
+                .help("Terug naar alle \(c.kind.plural.lowercased()) (⌘[)")
 
                 HStack(alignment: .center, spacing: 14) {
                     Initials(name: c.displayName, size: 52)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(c.displayName).font(.system(size: 30, weight: .semibold)).tracking(-0.7).lineLimit(1)
                             .accessibilityAddTraits(.isHeader)
-                        Text([c.city, c.archived ? "gearchiveerd" : nil, s.invoiceCount == 0 ? "nog geen facturen" : "\(s.invoiceCount) facturen"]
+                        Text([c.kind == .spoedpost ? "Spoedpost" : nil, c.city, c.archived ? "gearchiveerd" : nil, s.invoiceCount == 0 ? "nog geen facturen" : "\(s.invoiceCount) facturen"]
                                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.title3).foregroundStyle(.secondary)
                     }
@@ -282,7 +293,7 @@ struct ClientPage: View {
 
                 if c.archived {
                     Callout(icon: "archivebox", tint: .secondary, title: "Gearchiveerd",
-                            text: "Deze praktijk staat niet meer in de keuzelijsten. De facturen blijven bewaard.",
+                            text: "Deze \(c.kind.label.lowercased()) staat niet meer in de keuzelijsten. De facturen blijven bewaard.",
                             action: ("Zet terug", { store.setArchived(c, false) }))
                 }
 
@@ -387,7 +398,9 @@ struct ClientPage: View {
             }
             if invoices.isEmpty {
                 EmptyState(icon: "doc.text", title: "Nog geen facturen",
-                           message: "Facturen voor deze praktijk verschijnen hier.",
+                           message: c.kind == .spoedpost
+                            ? "Importeer de facturen die je al naar deze spoedpost hebt gestuurd, of maak een nieuwe."
+                            : "Facturen voor deze praktijk verschijnen hier.",
                            primary: c.archived ? nil : ("Nieuwe factuur", { store.startNewInvoice(for: c) }),
                            secondary: ("Importeer bestaande factuur…", { store.startImport(for: c) }), compact: true)
             } else {
@@ -474,9 +487,13 @@ struct ClientActions: View {
     let client: Client
 
     var body: some View {
-        Button("Nieuwe factuur voor deze praktijk") { store.startNewInvoice(for: client) }
+        Button("Nieuwe factuur voor deze \(client.kind.label.lowercased())") { store.startNewInvoice(for: client) }
             .disabled(client.archived)
         Button("Importeer bestaande factuur…") { store.startImport(for: client) }
+        Divider()
+        let other: ClientKind = client.kind == .praktijk ? .spoedpost : .praktijk
+        Button("Verplaats naar \(other.plural)") { store.setKind(client, other) }
+            .help("Bijv. als je een spoedpost eerder als praktijk had ingevoerd")
         Divider()
         if client.archived {
             Button("Zet terug uit archief") { store.setArchived(client, false) }

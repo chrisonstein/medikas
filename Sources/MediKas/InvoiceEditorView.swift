@@ -264,13 +264,13 @@ struct InvoiceEditorView: View {
 
     private var detailsCard: some View {
         VStack(alignment: .leading, spacing: 16) {
-            CardHeader(icon: "cross.case", title: "Praktijk en data")
+            CardHeader(icon: "cross.case", title: "Opdrachtgever en data")
             Grid(alignment: .topLeading, horizontalSpacing: 14, verticalSpacing: 14) {
                 GridRow {
                     LabeledField(label: "Opdrachtgever") {
-                        MenuField(placeholder: "Kies een praktijk…",
+                        MenuField(placeholder: "Kies een praktijk of spoedpost…",
                                   selection: Binding(get: { draft.clientID }, set: selectClient),
-                                  options: (store.activeClients + archivedSelected).map { (UUID?.some($0.id), $0.displayName) },
+                                  options: (store.activeClients + archivedSelected).map { (UUID?.some($0.id), $0.kind == .spoedpost ? "\($0.displayName) · spoedpost" : $0.displayName) },
                                   icon: "cross.case")
                     }
                     .gridCellColumns(2)
@@ -580,7 +580,7 @@ struct InvoiceEditorView: View {
     }
 
     private var problem: String? {
-        if draft.clientID == nil { return "Kies eerst een praktijk." }
+        if draft.clientID == nil { return "Kies eerst een praktijk of spoedpost." }
         if draft.number.trimmingCharacters(in: .whitespaces).isEmpty { return "Vul een factuurnummer in." }
         if store.isDuplicateNumber(draft.number, id: draft.id) { return "Factuurnummer \(draft.number) bestaat al." }
         return nil

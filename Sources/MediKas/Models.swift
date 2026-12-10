@@ -89,10 +89,22 @@ struct BusinessSettings: Codable, Equatable {
     var displayName: String { !tradeName.isEmpty ? tradeName : (!practiceName.isEmpty ? practiceName : "MediKas") }
 }
 
-// MARK: - Praktijk (klant)
+// MARK: - Relatie (praktijk of spoedpost)
+
+/// Soort opdrachtgever. Spoedposten (huisartsenposten) worden apart getoond en zijn in de
+/// statistieken als aparte inkomstenbron te filteren.
+enum ClientKind: String, Codable, CaseIterable, Identifiable {
+    case praktijk, spoedpost
+    var id: Self { self }
+
+    var label: String { self == .praktijk ? "Praktijk" : "Spoedpost" }
+    var plural: String { self == .praktijk ? "Praktijken" : "Spoedposten" }
+    var icon: String { self == .praktijk ? "cross.case" : "light.beacon.max" }
+}
 
 struct Client: Identifiable, Codable, Hashable {
     var id = UUID()
+    var kind: ClientKind = .praktijk
     var name = ""
     var contactPerson = ""
     var address = ""
@@ -116,6 +128,7 @@ struct Client: Identifiable, Codable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = Client()
         id = c.value(.id, UUID())
+        kind = c.value(.kind, d.kind)
         name = c.value(.name, d.name)
         contactPerson = c.value(.contactPerson, d.contactPerson)
         address = c.value(.address, d.address)
@@ -130,7 +143,7 @@ struct Client: Identifiable, Codable, Hashable {
         documentsFolder = c.value(.documentsFolder, d.documentsFolder)
     }
 
-    var displayName: String { name.isEmpty ? "Naamloze praktijk" : name }
+    var displayName: String { name.isEmpty ? (kind == .spoedpost ? "Naamloze spoedpost" : "Naamloze praktijk") : name }
 }
 
 // MARK: - Factuurregel (één werkdag)
@@ -326,6 +339,121 @@ struct Invoice: Identifiable, Codable, Hashable {
     }
 }
 
+// MARK: - Aankoopfactuur (uitgave)
+
+enum ExpenseCategory: String, Codable, CaseIterable, Identifiable {
+    case verzekeringen = "Verzekeringen"
+    case nascholing = "Opleiding en nascholing"
+    case lidmaatschappen = "Lidmaatschappen en registratie"
+    case materiaal = "Instrumenten en materiaal"
+    case kantoor = "Kantoor en software"
+    case telefoon = "Telefoon en internet"
+    case vervoer = "Vervoer"
+    case advies = "Administratie en advies"
+    case overig = "Overig"
+    var id: Self { self }
+
+    var icon: String {
+        switch self {
+        case .verzekeringen: "shield"
+        case .nascholing: "graduationcap"
+        case .lidmaatschappen: "person.text.rectangle"
+        case .materiaal: "stethoscope"
+        case .kantoor: "laptopcomputer"
+        case .telefoon: "iphone"
+        case .vervoer: "car"
+        case .advies: "briefcase"
+        case .overig: "square.grid.2x2"
+        }
+    }
+}
+
+struct Expense: Identifiable, Codable, Hashable {
+    var id = UUID()
+    var date = Date().startOfDay
+    var supplier = ""
+    var number = ""
+    var description = ""
+    var category: ExpenseCategory = .overig
+    /// Totaalbedrag inclusief btw.
+    var amount: Decimal = 0
+    /// Btw-bedrag (informatief; huisartsenzorg is vrijgesteld, btw is dus meestal kosten).
+    var vat: Decimal = 0
+    var paidDate: Date?
+    var notes = ""
+    /// Pad van de PDF, relatief aan de gegevensmap (Aankoopfacturen/<jaar>/…).
+    var archivedFile: String?
+    /// In één keer met meerdere geïmporteerd: gegevens zijn uit de PDF geraden en nog niet gecontroleerd.
+    var needsReview = false
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = Expense()
+        id = c.value(.id, UUID())
+        date = c.value(.date, d.date)
+        supplier = c.value(.supplier, d.supplier)
+        number = c.value(.number, d.number)
+        description = c.value(.description, d.description)
+        category = c.value(.category, d.category)
+        amount = c.value(.amount, d.amount)
+        vat = c.value(.vat, d.vat)
+        paidDate = c.value(.paidDate, d.paidDate)
+        notes = c.value(.notes, d.notes)
+        archivedFile = c.value(.archivedFile, d.archivedFile)
+        needsReview = c.value(.needsReview, d.needsReview)
+    }
+
+    var displayName: String { supplier.isEmpty ? "Onbekende leverancier" : supplier }
+    var isPaid: Bool { paidDate != nil }
+}
+
+// MARK: - Targets
+
+/// Omzettarget voor één jaar. Het jaartarget wordt over de maanden verdeeld; een maand kun je
+/// zelf vastzetten (bv. lager door verlof). Wat dan overblijft, gaat gelijk over de andere maanden.
+struct YearTarget: Codable, Hashable, Identifiable {
+    var year: Int
+    var amount: Decimal = 0
+    /// Vastgezette maandtargets (maand 1-12 → bedrag).
+    var monthOverrides: [Int: Decimal] = [:]
+
+    var id: Int { year }
+
+    init(year: Int, amount: Decimal = 0) { self.year = year; self.amount = amount }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        year = try c.decode(Int.self, forKey: .year)
+        amount = c.value(.amount, 0)
+        monthOverrides = c.value(.monthOverrides, [:])
+    }
+
+    /// Target per maand (1-12), afgerond op hele euro's; de som is altijd het jaartarget
+    /// (tenzij de vastgezette maanden samen al meer zijn).
+    var months: [Int: Decimal] {
+        let fixed = monthOverrides.filter { (1...12).contains($0.key) }
+        let free = (1...12).filter { fixed[$0] == nil }
+        let rest = max(0, amount - fixed.values.reduce(0, +))
+        var result = fixed
+        guard !free.isEmpty else { return result }
+        let each = (rest / Decimal(free.count)).rounded(0)
+        for m in free { result[m] = each }
+        // Afrondingsverschil in de laatste vrije maand
+        let diff = rest - each * Decimal(free.count)
+        if let last = free.last { result[last] = max(0, each + diff) }
+        return result
+    }
+
+    func month(_ m: Int) -> Decimal { months[m] ?? 0 }
+    func quarter(_ q: Int) -> Decimal { ((q - 1) * 3 + 1...(q * 3)).reduce(0) { $0 + month($1) } }
+    /// Target tot en met een maand.
+    func toDate(month m: Int) -> Decimal { (1...max(1, min(12, m))).reduce(0) { $0 + month($1) } }
+    var overridesTotal: Decimal { monthOverrides.values.reduce(0, +) }
+    var isOverbooked: Bool { !monthOverrides.isEmpty && overridesTotal > amount }
+}
+
 // MARK: - Alles samen
 
 struct AppData: Codable {
@@ -333,6 +461,8 @@ struct AppData: Codable {
     var settings = BusinessSettings()
     var clients: [Client] = []
     var invoices: [Invoice] = []
+    var expenses: [Expense] = []
+    var targets: [YearTarget] = []
 
     init() {}
 
@@ -342,5 +472,7 @@ struct AppData: Codable {
         settings = c.value(.settings, BusinessSettings())
         clients = try c.decodeIfPresent([Client].self, forKey: .clients) ?? []
         invoices = try c.decodeIfPresent([Invoice].self, forKey: .invoices) ?? []
+        expenses = try c.decodeIfPresent([Expense].self, forKey: .expenses) ?? []
+        targets = c.value(.targets, [])
     }
 }

@@ -7,7 +7,9 @@ enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
     case overzicht = "Overzicht"
     case facturen = "Facturen"
     case betalingen = "Betalingen"
+    case uitgaven = "Uitgaven"
     case praktijken = "Praktijken"
+    case spoedposten = "Spoedposten"
     case statistieken = "Statistieken"
     var id: Self { self }
 
@@ -16,8 +18,19 @@ enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
         case .overzicht: "house"
         case .facturen: "doc.text"
         case .betalingen: "eurosign.circle"
+        case .uitgaven: "cart"
         case .praktijken: "cross.case"
+        case .spoedposten: "light.beacon.max"
         case .statistieken: "chart.bar.xaxis"
+        }
+    }
+
+    /// Soort relatie die deze pagina toont (nil = geen relatiepagina).
+    var clientKind: ClientKind? {
+        switch self {
+        case .praktijken: .praktijk
+        case .spoedposten: .spoedpost
+        default: nil
         }
     }
 }
@@ -29,6 +42,7 @@ enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
 ///     logo.png             logo voor de factuur
 ///     Backups/             dagelijkse kopieën van data.json
 ///     Facturen/<jaar>/     PDF van elke verstuurde factuur (bewaarplicht 7 jaar)
+///     Aankoopfacturen/<jaar>/  PDF van elke ingevoerde aankoopfactuur
 @MainActor
 final class Store: ObservableObject {
     @Published var data: AppData { didSet { if !isLoading { scheduleSave() } } }
@@ -37,6 +51,10 @@ final class Store: ObservableObject {
     /// Gekozen originele PDF's van geïmporteerde facturen die nog niet bewaard zijn.
     var importSources: [UUID: ImportSource] = [:]
     @Published var paymentInvoice: Invoice?
+    /// Aankoopfactuur die bewerkt wordt (sheet).
+    @Published var editingExpense: Expense?
+    /// Gekozen PDF's van aankoopfacturen die nog niet bewaard zijn.
+    var expenseSources: [UUID: URL] = [:]
     @Published var logo: NSImage?
     @Published var patternImage: NSImage?
     /// Fouten en echte waarschuwingen: getoond als standaard macOS-melding (sheet op het actieve venster).
@@ -318,6 +336,7 @@ final class Store: ObservableObject {
                 }
                 Store.mergeCopy(from: backupFolder, to: target.appendingPathComponent("Backups", isDirectory: true))
                 Store.mergeCopy(from: archiveFolder, to: target.appendingPathComponent("Facturen", isDirectory: true))
+                Store.mergeCopy(from: expensesFolder, to: target.appendingPathComponent(Store.expensesFolderName, isDirectory: true))
             } catch {
                 alert = "Kopiëren naar de nieuwe map mislukt: \(error.localizedDescription)"
                 return
@@ -717,19 +736,26 @@ final class Store: ObservableObject {
 
     // MARK: Praktijken
 
+    /// Actieve relaties: eerst de praktijken, dan de spoedposten, elk op naam.
     var activeClients: [Client] {
-        data.clients.filter { !$0.archived }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        data.clients.filter { !$0.archived }.sorted {
+            if $0.kind != $1.kind { return $0.kind == .praktijk }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
     }
+
+    func activeClients(_ kind: ClientKind) -> [Client] { activeClients.filter { $0.kind == kind } }
 
     func client(_ id: UUID?) -> Client? { data.clients.first { $0.id == id } }
 
     /// Nieuwe praktijk met de standaardtarieven uit de instellingen.
     @discardableResult
-    func addClient() -> Client {
+    func addClient(kind: ClientKind = .praktijk) -> Client {
         var c = Client()
+        c.kind = kind
         c.hourlyRate = data.settings.defaultHourlyRate
         c.kmRate = data.settings.defaultKmRate
-        undoable("Nieuwe praktijk") { data.clients.append(c) }
+        undoable("Nieuwe \(kind.label.lowercased())") { data.clients.append(c) }
         return c
     }
 
@@ -796,6 +822,7 @@ final class Store: ObservableObject {
     var years: [Int] {
         var set = Set(data.invoices.map(\.date.year))
         set.formUnion(data.invoices.flatMap { $0.payments.map(\.date.year) })
+        set.formUnion(data.expenses.map(\.date.year))
         set.insert(Date().year)
         return set.sorted(by: >)
     }
@@ -1017,4 +1044,38 @@ final class Store: ObservableObject {
 
     /// Verstuurde facturen (concepten tellen niet mee in cijfers).
     var sentInvoices: [Invoice] { data.invoices.filter(\.isSent) }
+
+    /// Verstuurde facturen met de huidige soort relatie (praktijk/spoedpost) in `billTo.kind`,
+    /// zodat een relatie die later is verplaatst ook met terugwerkende kracht goed telt.
+    var statsInvoices: [Invoice] {
+        let kinds = Dictionary(data.clients.map { ($0.id, $0.kind) }, uniquingKeysWith: { a, _ in a })
+        return sentInvoices.map { inv in
+            var i = inv
+            if let id = inv.clientID, let k = kinds[id] { i.billTo.kind = k }
+            return i
+        }
+    }
+
+    // MARK: Targets
+
+    func target(for year: Int) -> YearTarget? { data.targets.first { $0.year == year && $0.amount > 0 } }
+
+    func setTarget(_ target: YearTarget) {
+        undoable("Wijzig target") {
+            data.targets.removeAll { $0.year == target.year }
+            if target.amount > 0 { data.targets.append(target) }
+        }
+    }
+
+    /// Verplaatst een relatie naar Praktijken of Spoedposten.
+    func setKind(_ client: Client, _ kind: ClientKind) {
+        guard let i = data.clients.firstIndex(where: { $0.id == client.id }) else { return }
+        undoable("Verplaats naar \(kind.plural)") { data.clients[i].kind = kind }
+        if selectedClientID == client.id {
+            selectedClientID = nil
+            sidebar = kind == .praktijk ? .praktijken : .spoedposten
+            DispatchQueue.main.async { self.selectedClientID = client.id }
+        }
+        show("\(client.displayName) staat nu bij \(kind.plural). De facturen tellen in de statistieken mee als \(kind.label.lowercased()).")
+    }
 }

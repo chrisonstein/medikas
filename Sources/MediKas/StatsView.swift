@@ -8,12 +8,19 @@ struct StatsView: View {
     @Local private var basis: DateBasis = .werkdatum
     @Local private var metric: ChartMetric = .omzet
     @Local private var showDetails = true
+    @Local private var source: IncomeSource = .alles
 
     private var scopeYear: Int? { grouping == .jaar ? nil : year }
-    private var sent: [Invoice] { store.sentInvoices }
+    private var all: [Invoice] { store.statsInvoices }
+    private var sent: [Invoice] { all.filter { source.includes($0.billTo.kind) } }
+    /// Kosten tellen alleen mee bij ‘Alles’ (ze horen niet bij één bron).
+    private var expenses: [Expense] { source == .alles ? store.data.expenses : [] }
+    private var hasSpoedposten: Bool {
+        store.data.clients.contains { $0.kind == .spoedpost } || all.contains { $0.billTo.kind == .spoedpost }
+    }
 
     var body: some View {
-        let rows = Analytics.periods(sent, grouping: grouping, basis: basis, year: scopeYear)
+        let rows = Analytics.periods(sent, expenses: expenses, grouping: grouping, basis: basis, year: scopeYear)
         let previous = scopeYear.map { Analytics.periods(sent, grouping: grouping, basis: basis, year: $0 - 1) }
         let clients = Analytics.clients(sent, basis: basis, year: scopeYear)
 
@@ -33,7 +40,27 @@ struct StatsView: View {
                 }
                 .padding(.bottom, 8)
 
-                if sent.isEmpty {
+                if !all.isEmpty && (hasSpoedposten || source != .alles) {
+                    HStack(spacing: 10) {
+                        Text("Inkomsten uit").font(.callout).foregroundStyle(.secondary)
+                        ChipPicker(options: IncomeSource.allCases, selection: $source) { $0.rawValue }
+                        Spacer()
+                        if source != .alles {
+                            Text("Kosten en target tellen alleen bij ‘Alles’").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                if !all.isEmpty && sent.isEmpty {
+                    EmptyState(icon: source == .spoedposten ? "light.beacon.max" : "cross.case",
+                               title: "Nog geen facturen van \(source.rawValue.lowercased())",
+                               message: source == .spoedposten
+                                ? "Voeg je spoedposten toe onder Relaties → Spoedposten en importeer de facturen die je al hebt verstuurd."
+                                : "Er zijn nog geen verstuurde facturen aan praktijken.",
+                               primary: ("Toon alles", { source = .alles }),
+                               secondary: source == .spoedposten ? ("Naar spoedposten", { store.sidebar = .spoedposten }) : nil)
+                        .card()
+                } else if sent.isEmpty {
                     EmptyState(icon: "chart.bar.xaxis", title: "Nog geen cijfers",
                                message: "Zodra je een factuur verstuurt, zie je hier je omzet, uren, kilometers en betaalgedrag per maand, kwartaal of jaar. Concepten tellen niet mee.",
                                primary: ("Naar facturen", { store.sidebar = .facturen }))
@@ -49,7 +76,9 @@ struct StatsView: View {
                 HStack(alignment: .top, spacing: 16) {
                     tiles(rows, previous: previous).frame(maxWidth: .infinity)
                     PeriodChartCard(title: "Verloop", icon: "chart.bar",
-                                    rows: { _ in rows }, highlightKey: PeriodKey.of(Date(), grouping), metric: $metric) {
+                                    rows: { _ in rows }, highlightKey: PeriodKey.of(Date(), grouping), metric: $metric,
+                                    metrics: source == .alles ? [.omzet, .ontvangen, .kosten, .uren, .km] : ChartMetric.income,
+                                    target: source == .alles ? targetForPeriod : nil) {
                         Menu {
                             Picker("Groeperen", selection: $grouping) {
                                 ForEach(Grouping.allCases) { Text("Per \($0.rawValue.lowercased())").tag($0) }
@@ -67,7 +96,21 @@ struct StatsView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
 
-                // Rij 2: praktijken (breed) + km en betaalgedrag (smal, gestapeld)
+                // Rij 2: target + verdeling praktijken/spoedposten
+                if source == .alles {
+                    HStack(alignment: .top, spacing: 16) {
+                        if let y = scopeYear { TargetCard(year: y, basis: basis).frame(maxWidth: .infinity) }
+                        if hasSpoedposten { SourcesCard(rows: rows, grouping: grouping, source: $source).frame(maxWidth: .infinity) }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                // Rij 2b: kosten en resultaat
+                if source == .alles && !store.data.expenses.isEmpty {
+                    costsCard(rows)
+                }
+
+                // Rij 3: praktijken (breed) + km en betaalgedrag (smal, gestapeld)
                 HStack(alignment: .top, spacing: 16) {
                     clientsCard(clients).frame(maxWidth: .infinity)
                     VStack(spacing: 16) {
@@ -93,6 +136,7 @@ struct StatsView: View {
         .canvas()
         .navigationTitle("Statistieken")
         .onChange(of: grouping) { _, g in if g != .jaar && year == nil { year = Date().year } }
+        .onChange(of: source) { _, s in if s != .alles && metric == .kosten { metric = .omzet } }
     }
 
     // MARK: Tegels
@@ -132,7 +176,8 @@ struct StatsView: View {
     private func clientsCard(_ clients: [ClientRow]) -> some View {
         let total = clients.sum(\.invoiced)
         return VStack(alignment: .leading, spacing: 14) {
-            CardHeader(icon: "cross.case", title: "Praktijken", subtitle: "\(clients.count) met omzet in deze periode")
+            CardHeader(icon: "cross.case", title: source == .spoedposten ? "Spoedposten" : (hasSpoedposten && source == .alles ? "Opdrachtgevers" : "Praktijken"),
+                       subtitle: "\(clients.count) met omzet in deze periode")
             if clients.isEmpty {
                 Text("Nog geen verstuurde facturen in deze periode.")
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 120)
@@ -143,6 +188,13 @@ struct StatsView: View {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack {
                             Text(c.name).fontWeight(.medium).lineLimit(1)
+                            if hasSpoedposten && source == .alles {
+                                HStack(spacing: 4) {
+                                    Circle().fill(c.kind.chartColor).frame(width: 7, height: 7)
+                                    Text(c.kind.label)
+                                }
+                                .font(.caption).foregroundStyle(.secondary)
+                            }
                             Spacer()
                             Text(c.invoiced.euro).monospacedDigit().fontWeight(.medium)
                         }
@@ -164,6 +216,73 @@ struct StatsView: View {
             Spacer(minLength: 0)
         }
         .card()
+    }
+
+    // MARK: Target in de grafiek
+
+    /// Target per periode in de grafiek: maand, kwartaal of jaar.
+    private func targetForPeriod(_ r: PeriodRow) -> Double? {
+        guard let t = store.target(for: r.key.year) else { return nil }
+        switch grouping {
+        case .maand: return t.month(r.key.index).double
+        case .kwartaal: return t.quarter(r.key.index).double
+        case .jaar: return t.amount.double
+        }
+    }
+
+    // MARK: Kosten en resultaat
+
+    private func costsCard(_ rows: [PeriodRow]) -> some View {
+        let invoiced = rows.sum(\.invoiced)
+        let costs = rows.sum(\.expenses)
+        let result = invoiced - costs
+        let scoped = store.data.expenses.filter { scopeYear == nil || $0.date.year == scopeYear }
+        let byCategory = ExpenseCategory.allCases
+            .map { c in (c, scoped.filter { $0.category == c }.sum(\.amount)) }
+            .filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }
+        return VStack(alignment: .leading, spacing: 14) {
+            CardHeader(icon: "cart", title: "Kosten en resultaat", subtitle: "Gefactureerd min aankoopfacturen (incl. btw)") {
+                Button("Naar uitgaven") { store.sidebar = .uitgaven }.buttonStyle(.link)
+            }
+            HStack(alignment: .top, spacing: 24) {
+                VStack(alignment: .leading, spacing: 10) {
+                    costLine("Gefactureerd", invoiced, bold: false)
+                    costLine("Kosten", costs, bold: false, minus: true)
+                    Divider()
+                    costLine("Resultaat", result, bold: true, color: result < 0 ? .orange : .primary)
+                    Text(invoiced > 0 ? "Kosten zijn \(Int((costs / invoiced * 100).double.rounded()))% van de omzet" : " ")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(width: 280)
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(byCategory.prefix(5), id: \.0) { c, amount in
+                        HStack(spacing: 10) {
+                            Label(c.rawValue, systemImage: c.icon).lineLimit(1).frame(width: 230, alignment: .leading)
+                            CapsuleBar(fraction: costs > 0 ? (amount / costs).double : 0, height: 6)
+                            Text(amount.euro).monospacedDigit().frame(width: 100, alignment: .trailing)
+                        }
+                        .font(.callout)
+                    }
+                    if byCategory.count > 5 {
+                        Text("+ \(byCategory.count - 5) andere categorieën").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if byCategory.isEmpty {
+                        Text("Geen aankoopfacturen in deze periode.").foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .card()
+    }
+
+    private func costLine(_ label: String, _ value: Decimal, bold: Bool, color: Color = .primary, minus: Bool = false) -> some View {
+        HStack {
+            Text(label).foregroundStyle(bold ? .primary : .secondary)
+            Spacer()
+            Text((minus ? "− " : "") + value.rounded().euro).monospacedDigit().foregroundStyle(color)
+        }
+        .font(bold ? .title3.weight(.semibold) : .body)
     }
 
     // MARK: Kilometers
@@ -253,6 +372,7 @@ struct StatsView: View {
         for r in rows {
             total.hours += r.hours; total.commuteKm += r.commuteKm; total.visitKm += r.visitKm
             total.hoursAmount += r.hoursAmount; total.kmAmount += r.kmAmount; total.received += r.received
+            total.expenses += r.expenses
             total.workDays.formUnion(r.workDays)
         }
         let all = rows + [total]
@@ -269,15 +389,21 @@ struct StatsView: View {
                 Text(r.label).fontWeight(isTotal(r) ? .semibold : .regular)
                     .foregroundStyle(r.invoiced == 0 && r.received == 0 && !isTotal(r) ? .secondary : .primary)
             }
-            .width(min: 90, ideal: 110)
-            TableColumn("Werkdagen") { r in cell("\(r.days)", r) }.width(min: 70, ideal: 80).alignment(.numeric)
-            TableColumn("Uren") { r in cell(r.hours.fmt(), r) }.width(min: 60, ideal: 70).alignment(.numeric)
-            TableColumn("Woon-werk km") { r in cell(r.commuteKm.fmt(0), r) }.width(min: 90, ideal: 100).alignment(.numeric)
-            TableColumn("Visite km") { r in cell(r.visitKm.fmt(0), r) }.width(min: 70, ideal: 80).alignment(.numeric)
-            TableColumn("Werkzaamheden") { r in cell(r.hoursAmount.euro, r) }.width(min: 100, ideal: 120).alignment(.numeric)
-            TableColumn("Reiskosten") { r in cell(r.kmAmount.rounded().euro, r) }.width(min: 90, ideal: 100).alignment(.numeric)
-            TableColumn("Gefactureerd") { r in cell(r.invoiced.euro, r) }.width(min: 100, ideal: 120).alignment(.numeric)
-            TableColumn("Ontvangen") { r in cell(r.received.euro, r) }.width(min: 100, ideal: 120).alignment(.numeric)
+            .width(95)
+            TableColumn("Werkdagen") { r in cell("\(r.days)", r) }.width(72).alignment(.numeric)
+            TableColumn("Uren") { r in cell(r.hours.fmt(), r) }.width(58).alignment(.numeric)
+            TableColumn("Km") { r in cell(r.km.fmt(0), r).help("Woon-werk \(r.commuteKm.fmt(0)) · visites \(r.visitKm.fmt(0))") }.width(70).alignment(.numeric)
+            Group {
+            TableColumn("Werkzaamheden") { r in cell(r.hoursAmount.euro, r) }.width(108).alignment(.numeric)
+            TableColumn("Reiskosten") { r in cell(r.kmAmount.rounded().euro, r) }.width(88).alignment(.numeric)
+            TableColumn("Gefactureerd") { r in cell(r.invoiced.euro, r) }.width(110).alignment(.numeric)
+            TableColumn("Ontvangen") { r in cell(r.received.euro, r) }.width(105).alignment(.numeric)
+            TableColumn("Kosten") { r in cell(source == .alles ? r.expenses.euro : "—", r) }.width(95).alignment(.numeric)
+            TableColumn("Resultaat") { r in
+                cell(source == .alles ? r.result.rounded().euro : "—", r, color: r.result < 0 ? .orange : .primary)
+            }
+            .width(108).alignment(.numeric)
+            }
         }
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .background(TableGridLines().frame(width: 0, height: 0))   // scheidingslijnen tussen de rijen
@@ -288,10 +414,97 @@ struct StatsView: View {
     }
 
     private func exportCSV(_ rows: [PeriodRow]) {
-        let text = CSV.make(["Periode", "Werkdagen", "Uren", "Woon-werk km", "Visite km", "Bedrag uren", "Km-vergoeding", "Gefactureerd", "Ontvangen"],
+        let text = CSV.make(["Periode", "Werkdagen", "Uren", "Woon-werk km", "Visite km", "Bedrag uren", "Km-vergoeding", "Gefactureerd",
+                             "Waarvan praktijken", "Waarvan spoedposten", "Ontvangen", "Kosten", "Resultaat"],
                             rows.map { [$0.label, "\($0.days)", CSV.num($0.hours), CSV.num($0.commuteKm), CSV.num($0.visitKm),
-                                        CSV.num($0.hoursAmount), CSV.num($0.kmAmount.rounded()), CSV.num($0.invoiced), CSV.num($0.received)] })
-        let scope = scopeYear.map(String.init) ?? "alle jaren"
+                                        CSV.num($0.hoursAmount), CSV.num($0.kmAmount.rounded()), CSV.num($0.invoiced),
+                                        CSV.num($0.practiceAmount.rounded()), CSV.num($0.spoedpostAmount.rounded()), CSV.num($0.received),
+                                        CSV.num($0.expenses), CSV.num($0.result.rounded())] })
+        let scope = (scopeYear.map(String.init) ?? "alle jaren") + (source == .alles ? "" : " \(source.rawValue.lowercased())")
         CSV.save(text, name: "Statistieken per \(grouping.rawValue.lowercased()) \(scope) (\(basis.rawValue.lowercased())).csv")
+    }
+}
+
+
+// MARK: - Praktijken en spoedposten
+
+/// Verdeling van de omzet over praktijken en spoedposten, met een gestapelde grafiek per periode.
+struct SourcesCard: View {
+    let rows: [PeriodRow]
+    let grouping: Grouping
+    @Binding var source: IncomeSource
+    @Local private var hovered: String?
+
+    init(rows: [PeriodRow], grouping: Grouping, source: Binding<IncomeSource>) {
+        self.rows = rows; self.grouping = grouping; _source = source
+    }
+
+    private struct Part: Identifiable {
+        let row: PeriodRow
+        let kind: ClientKind
+        var id: String { row.shortLabel + kind.rawValue }
+        var amount: Double { (kind == .praktijk ? row.practiceAmount : row.spoedpostAmount).double }
+    }
+
+    var body: some View {
+        let practice = rows.sum(\.practiceAmount).rounded()
+        let spoed = rows.sum(\.spoedpostAmount).rounded()
+        let total = practice + spoed
+        let hoveredRow = rows.first { $0.shortLabel == hovered }
+        VStack(alignment: .leading, spacing: 14) {
+            CardHeader(icon: "chart.bar.doc.horizontal", title: "Praktijken en spoedposten",
+                       subtitle: hoveredRow.map { $0.label } ?? "Gefactureerd per bron · klik om te filteren")
+            HStack(spacing: 12) {
+                legendButton(.praktijk, hoveredRow.map { $0.practiceAmount.rounded() } ?? practice,
+                             of: hoveredRow.map { $0.invoiced } ?? total)
+                legendButton(.spoedpost, hoveredRow.map { $0.spoedpostAmount.rounded() } ?? spoed,
+                             of: hoveredRow.map { $0.invoiced } ?? total)
+            }
+            Chart(rows.flatMap { r in ClientKind.allCases.map { Part(row: r, kind: $0) } }) { p in
+                BarMark(x: .value("Periode", p.row.shortLabel), y: .value("Gefactureerd", p.amount), width: .ratio(0.58))
+                    .foregroundStyle(by: .value("Bron", p.kind.plural))
+                    .cornerRadius(3)
+                    .opacity(hovered == nil || hovered == p.row.shortLabel ? 1 : 0.45)
+                    .accessibilityLabel("\(p.row.label), \(p.kind.plural)")
+                    .accessibilityValue(Decimal(p.amount).rounded(0).euro)
+            }
+            .chartForegroundStyleScale([ClientKind.praktijk.plural: ClientKind.praktijk.chartColor,
+                                        ClientKind.spoedpost.plural: ClientKind.spoedpost.chartColor])
+            .chartLegend(.hidden)   // de knoppen hierboven zijn de legenda
+            .chartXSelection(value: $hovered)
+            .chartYAxis {
+                AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { v in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3])).foregroundStyle(Color.secondary.opacity(0.35))
+                    AxisValueLabel { if let d = v.as(Double.self) { Text(ChartMetric.omzet.axis(d)) } }
+                }
+            }
+            .chartXAxis { AxisMarks { _ in AxisValueLabel().font(.caption) } }
+            .frame(minHeight: 150)
+        }
+        .card()
+    }
+
+    private func legendButton(_ kind: ClientKind, _ amount: Decimal, of total: Decimal) -> some View {
+        let target: IncomeSource = kind == .praktijk ? .praktijken : .spoedposten
+        return Button { source = target } label: {
+            HStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 3).fill(kind.chartColor).frame(width: 10, height: 10)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(kind.plural).font(.caption).foregroundStyle(.secondary)
+                    Text(amount.euro).font(.system(.title3, design: .rounded).weight(.semibold)).monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                }
+                Spacer(minLength: 4)
+                Text(total > 0 ? "\(Int((amount / total * 100).double.rounded()))%" : "—")
+                    .font(.callout.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
+            }
+            .padding(10)
+            .background(Color.well, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Toon alleen \(kind.plural.lowercased())")
+        .accessibilityLabel("\(kind.plural), \(amount.euro)")
+        .accessibilityHint("Filtert de statistieken op \(kind.plural.lowercased())")
     }
 }

@@ -1,10 +1,45 @@
 import AppKit
+import SwiftUI
 import UniformTypeIdentifiers
 import Foundation
 
 enum Grouping: String, CaseIterable, Identifiable {
     case maand = "Maand", kwartaal = "Kwartaal", jaar = "Jaar"
     var id: Self { self }
+}
+
+/// Welke inkomsten meetellen in de statistieken.
+enum IncomeSource: String, CaseIterable, Identifiable {
+    case alles = "Alles", praktijken = "Praktijken", spoedposten = "Spoedposten"
+    var id: Self { self }
+
+    func includes(_ kind: ClientKind) -> Bool {
+        switch self {
+        case .alles: true
+        case .praktijken: kind == .praktijk
+        case .spoedposten: kind == .spoedpost
+        }
+    }
+}
+
+extension ClientKind {
+    /// Vaste kleur per bron (gevalideerd op kleurenblindheid, licht en donker).
+    var chartColor: Color {
+        Color(nsColor: NSColor(name: nil) { a in
+            let dark = a.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            switch self {
+            case .praktijk: return NSColor(hex: dark ? 0x338CED : 0x257DE0)
+            case .spoedpost: return NSColor(hex: dark ? 0xE76624 : 0xF47230)
+            }
+        })
+    }
+}
+
+extension NSColor {
+    convenience init(hex: Int) {
+        self.init(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
+                  blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+    }
 }
 
 enum DateBasis: String, CaseIterable, Identifiable {
@@ -48,8 +83,14 @@ struct PeriodRow: Identifiable {
     var kmAmount: Decimal = 0
     var received: Decimal = 0
     var workDays = Set<Date>()
+    /// Gefactureerd per bron.
+    var practiceAmount: Decimal = 0
+    var spoedpostAmount: Decimal = 0
+    /// Aankoopfacturen (incl. btw) op factuurdatum.
+    var expenses: Decimal = 0
 
     var id: PeriodKey { key }
+    var result: Decimal { invoiced - expenses }
     var km: Decimal { commuteKm + visitKm }
     var invoiced: Decimal { hoursAmount + kmAmount.rounded() }
     var days: Int { workDays.count }
@@ -64,11 +105,13 @@ struct ClientRow: Identifiable {
     var received: Decimal = 0
     var outstanding: Decimal = 0
     var invoices = 0
+    var kind: ClientKind = .praktijk
 }
 
 enum Analytics {
     /// Cijfers per periode. `year == nil` → alle jaren.
-    static func periods(_ invoices: [Invoice], grouping: Grouping, basis: DateBasis, year: Int?) -> [PeriodRow] {
+    /// `invoices` moeten de actuele soort relatie in `billTo.kind` hebben (zie Store.statsInvoices).
+    static func periods(_ invoices: [Invoice], expenses: [Expense] = [], grouping: Grouping, basis: DateBasis, year: Int?) -> [PeriodRow] {
         var rows: [PeriodKey: PeriodRow] = [:]
         func inScope(_ d: Date) -> Bool { year == nil || d.year == year }
         func row(_ k: PeriodKey) -> PeriodRow { rows[k] ?? PeriodRow(key: k) }
@@ -89,6 +132,8 @@ enum Analytics {
                 r.visitKm += line.visitKm
                 r.hoursAmount += line.hoursAmount
                 r.kmAmount += line.totalKm * inv.kmRate
+                let amount = line.hoursAmount + line.totalKm * inv.kmRate
+                if inv.billTo.kind == .spoedpost { r.spoedpostAmount += amount } else { r.practiceAmount += amount }
                 r.workDays.insert(line.date.startOfDay)
                 rows[k] = r
             }
@@ -98,6 +143,12 @@ enum Analytics {
                 r.received += p.amount
                 rows[k] = r
             }
+        }
+        for e in expenses where inScope(e.date) {
+            let k = PeriodKey.of(e.date, grouping)
+            var r = row(k)
+            r.expenses += e.amount
+            rows[k] = r
         }
         return rows.values.sorted { $0.key < $1.key }.map {
             var r = $0
@@ -111,7 +162,7 @@ enum Analytics {
         var rows: [UUID: ClientRow] = [:]
         for inv in invoices where inv.isSent {
             let key = inv.clientID ?? inv.billTo.id
-            var r = rows[key] ?? ClientRow(id: key, name: inv.billTo.displayName)
+            var r = rows[key] ?? ClientRow(id: key, name: inv.billTo.displayName, kind: inv.billTo.kind)
             var counted = false
             for line in inv.lines {
                 let d = basis == .werkdatum ? line.date : inv.date

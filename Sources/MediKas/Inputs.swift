@@ -129,6 +129,8 @@ struct NumberField: View {
         var t = s.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "")
         if t.isEmpty { return 0 }
         if t.contains(",") { t = t.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".") }
+        // "120.000" of "1.250" (Nederlandse duizendtallen, zo toont het veld ze ook) → geen decimaalpunt
+        else if t.range(of: #"^-?[1-9]\d{0,2}(\.\d{3})+$"#, options: .regularExpression) != nil { t = t.replacingOccurrences(of: ".", with: "") }
         guard t.range(of: #"^-?\d*\.?\d*$"#, options: .regularExpression) != nil, t != ".", t != "-" else { return nil }
         return Decimal(string: t, locale: Locale(identifier: "en_US_POSIX"))
     }

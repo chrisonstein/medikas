@@ -11,6 +11,9 @@ enum Demo {
         if args.contains("--selftest-clients") { selfTestClients() }
         if let i = args.firstIndex(of: "--render-previews"), i + 1 < args.count { renderPreviews(to: URL(fileURLWithPath: args[i + 1])) }
         if let i = args.firstIndex(of: "--snapshot-window"), i + 1 < args.count { snapshotWindow(to: URL(fileURLWithPath: args[i + 1])) }
+        if let i = args.firstIndex(of: "--render-finance"), i + 1 < args.count { renderFinance(to: URL(fileURLWithPath: args[i + 1])) }
+        if args.contains("--selftest-targets") { selfTestTargets() }
+        if args.contains("--selftest-expenses") { selfTestExpenses() }
         if args.contains("--selftest-clicks") { selfTestClicks() }
         if args.contains("--selftest-keyboard") { selfTestKeyboard() }
         if args.contains("--selftest-filters") { selfTestFilters() }
@@ -138,6 +141,108 @@ enum Demo {
         return d
     }
 
+    /// Voorbeeldgegevens voor spoedposten, aankoopfacturen en een target (bovenop sampleData).
+    static func addFinanceSamples(_ d: inout AppData) {
+        var post = Client(); post.kind = .spoedpost; post.name = "Huisartsenpost Regio"; post.city = "Stad"; post.commuteKm = 30
+        d.clients.append(post)
+        for monthOffset in 0..<12 {
+            let start = nlCalendar.date(byAdding: .month, value: monthOffset - 11, to: nlCalendar.date(from: DateComponents(year: Date().year, month: Date().month, day: 1))!)!
+            var inv = Invoice()
+            inv.clientID = post.id; inv.billTo = post; inv.kmRate = Decimal(string: "0.23")!; inv.isImported = true; inv.isSent = true
+            for n in 0..<(2 + monthOffset % 3) {
+                var l = WorkLine(); l.date = start.adding(days: 3 + n * 7); l.hours = 8; l.hourlyRate = 110; l.commuteKm = 30
+                inv.lines.append(l)
+            }
+            inv.number = "HAP-\(start.year)-\(start.month)"
+            inv.date = start.adding(days: 27); inv.dueDate = inv.date.adding(days: 30)
+            if monthOffset < 10 { inv.payments = [Payment(date: inv.date.adding(days: 20), amount: inv.total)] }
+            d.invoices.append(inv)
+        }
+        let samples: [(String, ExpenseCategory, Decimal, Int)] = [
+            ("VvAA", .verzekeringen, 1240, 1), ("KNMG", .lidmaatschappen, 485, 1), ("LHV", .lidmaatschappen, 620, 2),
+            ("NHG Nascholing", .nascholing, 395, 3), ("Medische Groothandel", .materiaal, 212.5, 4), ("KPN", .telefoon, 45, 0),
+            ("Boekhouder", .advies, 650, 5), ("Apple", .kantoor, 1299, 6), ("NS", .vervoer, 86.4, 2),
+        ]
+        for (i, (name, cat, amount, back)) in samples.enumerated() {
+            var e = Expense(); e.supplier = name; e.category = cat; e.amount = amount; e.vat = (amount * 21 / 121).rounded()
+            e.date = nlCalendar.date(byAdding: .month, value: -back, to: Date())!.adding(days: -i).startOfDay
+            e.paidDate = e.date; e.description = cat.rawValue
+            e.needsReview = i == 4
+            d.expenses.append(e)
+        }
+        var t = YearTarget(year: Date().year, amount: 120_000)
+        t.monthOverrides[7] = 4_000   // verlof in juli
+        d.targets = [t]
+    }
+
+    /// Rendert de schermen voor uitgaven, spoedposten, targets en statistieken.
+    @MainActor static func renderFinance(to dir: URL) {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = Store(loadAsync: false)
+        var d = sampleData(); addFinanceSamples(&d)
+        store.data = d
+        func shot<V: View>(_ name: String, _ view: V, size: CGSize, dark: Bool) {
+            let host = NSHostingView(rootView: view.environmentObject(store).environment(\.locale, nl))
+            host.frame = CGRect(origin: .zero, size: size)
+            host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = host
+            window.appearance = host.appearance
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+            host.layoutSubtreeIfNeeded()
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("\(name).png"))
+        }
+        shot("statistieken", StatsView(), size: CGSize(width: 1180, height: 2100), dark: false)
+        shot("statistieken-donker", StatsView(), size: CGSize(width: 1180, height: 2100), dark: true)
+        shot("uitgaven", ExpensesView(), size: CGSize(width: 1180, height: 900), dark: false)
+        shot("uitgave-editor", ExpenseEditorView(draft: store.data.expenses[4], isNew: false), size: CGSize(width: 720, height: 760), dark: false)
+        shot("spoedposten", ClientsOverview(kind: .spoedpost), size: CGSize(width: 1100, height: 500), dark: false)
+        shot("targets", TargetsSheet(year: Date().year), size: CGSize(width: 720, height: 680), dark: false)
+        exit(0)
+    }
+
+    /// Test van aankoopfacturen importeren, verplaatsen en verwijderen (met MEDIKAS_DATA_DIR naar een lege testmap).
+    @MainActor static func selfTestExpenses() {
+        let fm = FileManager.default
+        let store = Store(loadAsync: false)
+        store.data = sampleData()
+        let tmp = fm.temporaryDirectory.appendingPathComponent("medikas-exp-\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        var urls: [URL] = []
+        for (i, inv) in store.data.invoices.prefix(2).enumerated() {
+            let url = tmp.appendingPathComponent("aankoop\(i).pdf")
+            try? InvoicePDF.data(for: inv, settings: store.data.settings, brand: store.brand)?.write(to: url)
+            urls.append(url)
+        }
+        store.importExpenses(urls)
+        let files = { (fm.enumerator(atPath: store.expensesFolder.path)?.allObjects as? [String] ?? []).filter { $0.hasSuffix(".pdf") }.sorted() }
+        print("geïmporteerd: \(store.data.expenses.count), te controleren: \(store.data.expenses.filter(\.needsReview).count), bestanden: \(files())")
+        for e in store.data.expenses { print("  \(e.supplier) | \(e.number) | \(e.date.short) | \(e.amount.euro)") }
+        var e = store.data.expenses[0]
+        e.supplier = "VvAA"; e.date = nlCalendar.date(from: DateComponents(year: 2024, month: 3, day: 5))!
+        store.save(e)
+        print("na wijzigen: \(store.data.expenses[0].archivedFile ?? "-"), review: \(store.data.expenses[0].needsReview), bestanden: \(files())")
+        store.delete(store.data.expenses[1])
+        print("na verwijderen: \(files())")
+        exit(0)
+    }
+
+    @MainActor static func selfTestTargets() {
+        var t = YearTarget(year: 2026, amount: 120_000)
+        print("gelijk: \(t.month(1)) … som \(t.months.values.reduce(0, +))")
+        t.monthOverrides[7] = 0
+        print("juli verlof: juli \(t.month(7)), jan \(t.month(1)), som \(t.months.values.reduce(0, +))")
+        t.monthOverrides[8] = 200_000
+        print("overboekt: \(t.isOverbooked), jan \(t.month(1))")
+        var u = YearTarget(year: 2026, amount: 100_000)
+        print("afronding: \((1...12).map { u.month($0) }), som \(u.months.values.reduce(0, +))")
+        u.amount = 0
+        exit(0)
+    }
+
     /// Test van verhuizen + archiveren (gebruik met MEDIKAS_DATA_DIR naar een lege testmap).
     @MainActor static func selfTestStorage(_ target: URL) {
         let fm = FileManager.default
@@ -262,7 +367,7 @@ enum Demo {
         store.data.invoices[2].memo = "Herinnering gestuurd op 3 december"
         shot("facturen-licht", InvoicesView(), size: CGSize(width: 1180, height: 900), dark: false)
         shot("betalingen-licht", PaymentsView(), size: CGSize(width: 1180, height: 1000), dark: false)
-        shot("praktijken-overzicht", ClientsOverview(), size: CGSize(width: 1100, height: 600), dark: false)
+        shot("praktijken-overzicht", ClientsOverview(kind: .praktijk), size: CGSize(width: 1100, height: 600), dark: false)
         shot("praktijk-licht", ClientPage(clientID: store.data.clients[0].id), size: CGSize(width: 1100, height: 1500), dark: false)
         shot("editor-donker", InvoiceEditorView(draft: store.data.invoices[3], isNew: false), size: CGSize(width: 1080, height: 900), dark: true)
         shot("correctie-venster", CorrectionSheet(invoice: store.data.invoices[3]) { _ in }, size: CGSize(width: 540, height: 560), dark: false)
