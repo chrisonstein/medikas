@@ -14,6 +14,10 @@ enum Demo {
         if let i = args.firstIndex(of: "--render-finance"), i + 1 < args.count { renderFinance(to: URL(fileURLWithPath: args[i + 1])) }
         if args.contains("--selftest-targets") { selfTestTargets() }
         if args.contains("--selftest-expenses") { selfTestExpenses() }
+        if args.contains("--selftest-invoice-text") { selfTestInvoiceText() }
+        if let i = args.firstIndex(of: "--read-expense"), i + 1 < args.count {
+            print(ExpensePDFInfo.read(URL(fileURLWithPath: args[i + 1]))); exit(0)
+        }
         if args.contains("--selftest-clicks") { selfTestClicks() }
         if args.contains("--selftest-keyboard") { selfTestKeyboard() }
         if args.contains("--selftest-filters") { selfTestFilters() }
@@ -228,6 +232,100 @@ enum Demo {
         store.delete(store.data.expenses[1])
         print("na verwijderen: \(files())")
         exit(0)
+    }
+
+    /// Herkenning van aankoopfacturen in verschillende opmaken (alle gegevens verzonnen).
+    static func selfTestInvoiceText() {
+        typealias Case = (name: String, text: String, supplier: String?, number: String?, date: String?, total: String?, vat: String?)
+        let cases: [Case] = [
+            ("verzekeraar: tabel, ¬ als euroteken", """
+            \u{FFFC}
+            PolisPolis
+            Nederland C.V.
+            PERSOONLIJK
+            Praktijk Voorbeeld
+            1234 AB DORP
+            IBAN NL00BANK0123456789BIC BANKNL2U
+            BTWnr NL000000000B01
+            FACTUUR
+            Datum 22 oktober 2026
+            Kenmerk 1000444
+            Hierbij ontvangt u de nota. Het door u te betalen bedrag
+            wordt rond 25 oktober 2026 afgeschreven van uw rekeningnummer NL00BANK******0000.
+            Factuurnr. Soort verzekering Boekdatum Incassobedrag
+            95000482 Beroeps-/bedrijfsaanspr. 21-10-2026 ¬ 42,86
+            Van 01-11-2026 tot 01-12-2026
+            Polisnummer : MM000411783 (P344)
+            Administratiekosten: EUR 2,09
+            Assurantiebelasting: ¬ 7,44
+            Door u te betalen ¬ 42,86
+            Polis Nederland C.V. is geregistreerd onder nummer 12000000. Polis Nederland C.V. is gevestigd in Stad
+            relatienummer/factuurnummer bij uw betaling te vermelden.
+            """, "Polis Nederland C.V.", "95000482", "22-10-2026", "42.86", nil),
+            ("labels met dubbele punt", """
+            Kantoorshop B.V.
+            Factuurnummer: F2026-0193
+            Factuurdatum: 03-02-2026
+            Vervaldatum: 05-03-2026
+            Subtotaal € 1.000,00
+            BTW 21% € 210,00
+            Totaal incl. btw € 1.210,00
+            """, "Kantoorshop B.V.", "F2026-0193", "03-02-2026", "1210", "210"),
+            ("tabelkop met klantnummer en datum ervoor", """
+            De Medische Groothandel BV
+            Klantnummer Factuurdatum Factuurnummer Vervaldatum
+            88123 14-05-2026 700451 13-06-2026
+            Totaal excl. btw 100,00
+            Totaal btw 21,00
+            Te betalen 121,00
+            """, "De Medische Groothandel BV", "700451", "14-05-2026", "121", "21"),
+            ("labels en waarden in aparte kolommen", """
+            www.telefoonbedrijf.nl
+            Factuurnummer
+            Factuurdatum
+            Vervaldatum
+            TB-40012
+            1 mrt. 2026
+            15 mrt. 2026
+            Totaalbedrag
+            € 45,00
+            """, "Telefoonbedrijf", "TB-40012", "01-03-2026", "45", nil),
+            ("Engels", """
+            Software Company Ltd.
+            Invoice number INV-22871
+            Date of issue October 5, 2026
+            Date due November 4, 2026
+            Subtotal €1,000.00
+            VAT 21% €210.00
+            Amount due €1,210.00
+            """, "Software Company Ltd.", "INV-22871", "05-10-2026", "1210", "210"),
+            ("twee btw-tarieven, eigen naam op de factuur", """
+            Praktijk Voorbeeld B.V.
+            Stichting Nascholing Huisartsen
+            Factuur 2026-77
+            Datum: 2026-04-09
+            9% btw over 100,00 9,00
+            21% btw over 200,00 42,00
+            Totaal 351,00
+            """, "Stichting Nascholing Huisartsen", "2026-77", "09-04-2026", "351", "51"),
+            ("niets te vinden: leeg laten", "Bedankt voor uw bestelling", nil, nil, nil, nil, nil),
+        ]
+        var failed = 0
+        for c in cases {
+            let r = ExpensePDFInfo.parse(c.text, own: ["Praktijk Voorbeeld"])
+            func check(_ field: String, _ got: String?, _ want: String?) {
+                if got != want { failed += 1; print("FOUT \(c.name) – \(field): \(got ?? "leeg") (verwacht \(want ?? "leeg"))") }
+            }
+            if c.supplier != nil { check("leverancier", r.supplier, c.supplier) }
+            check("nummer", r.number, c.number)
+            check("datum", r.date?.short, c.date)
+            check("totaal", r.total.map { "\($0)" }, c.total)
+            check("btw", r.vat.map { "\($0)" }, c.vat)
+        }
+        let again = ExpensePDFInfo.parse(cases[0].text, known: ["Polis"]).supplier
+        if again != "Polis" { failed += 1; print("FOUT bekende leverancier: \(again ?? "leeg")") }
+        print(failed == 0 ? "alle \(cases.count) facturen goed" : "\(failed) fouten")
+        exit(failed == 0 ? 0 : 1)
     }
 
     @MainActor static func selfTestTargets() {

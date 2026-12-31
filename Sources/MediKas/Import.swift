@@ -19,7 +19,7 @@ struct ImportedPDFInfo: Equatable {
 
     static func parse(_ text: String) -> ImportedPDFInfo {
         var info = ImportedPDFInfo()
-        info.number = firstMatch(#"(?i)factuur\s*(?:nummer|nr\.?|no\.?|#)\s*[:#]?\s*([A-Za-z0-9][A-Za-z0-9\-/\.]*[A-Za-z0-9])"#, in: text)
+        info.number = firstMatch(#"(?i)factuur\s*(?:nummer|nr\.?|no\.?|#)\s*[:#]?\s*(?=\S*\d)([A-Za-z0-9][A-Za-z0-9\-/\.]*[A-Za-z0-9])"#, in: text)
         info.date = firstMatch(#"(?i)factuurdatum\s*:?\s*"# + datePattern, in: text).flatMap(parseDate)
             ?? firstMatch(#"(?i)\bdatum\s*:?\s*"# + datePattern, in: text).flatMap(parseDate)
         info.dueDate = firstMatch(#"(?i)(?:vervaldatum|uiterste betaaldatum|te voldoen v[óo][óo]r)\s*:?\s*"# + datePattern, in: text).flatMap(parseDate)
@@ -27,6 +27,11 @@ struct ImportedPDFInfo: Equatable {
         let totals = allMatches(#"(?im)^(?!.*subtotaal).*totaal[^\n]*?€?\s*(-?\d{1,3}(?:\.\d{3})*,\d{2}|-?\d+,\d{2})"#, in: text)
             .compactMap(parseAmount)
         info.total = totals.max()
+        // Andere opmaak (labels boven de waarde, ‘te betalen’, …)
+        let other = InvoiceText(text)
+        info.number = info.number ?? other.number
+        info.date = info.date ?? other.date
+        info.total = info.total ?? other.total
         return info
     }
 

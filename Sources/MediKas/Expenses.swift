@@ -16,36 +16,17 @@ struct ExpensePDFInfo: Equatable {
     var total: Decimal?
     var vat: Decimal?
 
-    static func read(_ url: URL) -> ExpensePDFInfo {
-        let text = PDFDocument(url: url)?.string ?? ""
-        let base = ImportedPDFInfo.parse(text)
-        var info = ExpensePDFInfo(number: base.number, date: base.date, total: base.total)
-        info.vat = vatAmount(in: text)
-        info.supplier = supplier(in: text) ?? supplierFromFileName(url.deletingPathExtension().lastPathComponent)
+    static func read(_ url: URL, known: [String] = [], own: [String] = []) -> ExpensePDFInfo {
+        var info = parse(PDFDocument(url: url)?.string ?? "", known: known, own: own)
+        if info.supplier == nil { info.supplier = supplierFromFileName(url.deletingPathExtension().lastPathComponent) }
         return info
     }
 
-    /// Btw-bedrag: het hoogste bedrag op een regel met 'btw' of 'vat' (geen percentages).
-    private static func vatAmount(in text: String) -> Decimal? {
-        guard let re = try? NSRegularExpression(pattern: #"(?im)^.*\b(?:btw|vat|omzetbelasting)\b[^\n]*?€?\s*(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2})\s*$"#) else { return nil }
-        let ns = text as NSString
-        return re.matches(in: text, range: NSRange(location: 0, length: ns.length))
-            .compactMap { ImportedPDFInfo.parseAmount(ns.substring(with: $0.range(at: 1))) }
-            .max()
-    }
-
-    /// Leverancier: de eerste regel met letters die geen standaardkop is (meestal de bedrijfsnaam bovenaan).
-    private static func supplier(in text: String) -> String? {
-        let skip = ["factuur", "invoice", "rekening", "nota", "pagina", "page", "datum", "aan:", "to:"]
-        for raw in text.components(separatedBy: .newlines).prefix(12) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            guard line.count >= 3, line.count <= 60,
-                  line.rangeOfCharacter(from: .letters) != nil,
-                  !skip.contains(where: { line.lowercased().hasPrefix($0) }),
-                  line.filter(\.isNumber).count < line.count / 2 else { continue }
-            return line
-        }
-        return nil
+    static func parse(_ text: String, known: [String] = [], own: [String] = []) -> ExpensePDFInfo {
+        let t = InvoiceText(text)
+        let total = t.total
+        return ExpensePDFInfo(supplier: t.supplier(known: known, own: own), number: t.number, date: t.date,
+                              total: total, vat: t.vat(total: total))
     }
 
     private static func supplierFromFileName(_ name: String) -> String? {
@@ -95,10 +76,16 @@ extension Store {
         return panel.runModal() == .OK ? panel.urls : []
     }
 
+    func readExpensePDF(_ url: URL) -> ExpensePDFInfo {
+        let s = data.settings
+        return ExpensePDFInfo.read(url, known: Array(Set(data.expenses.filter { !$0.needsReview }.map(\.supplier))),
+                                   own: [s.practiceName, s.tradeName, s.ownerName, s.website, s.email])
+    }
+
     func makeExpense(pdf url: URL?) -> Expense {
         var e = Expense()
         if let url {
-            let info = ExpensePDFInfo.read(url)
+            let info = readExpensePDF(url)
             e.supplier = info.supplier ?? ""
             e.number = info.number ?? ""
             e.date = info.date ?? Date().startOfDay
@@ -561,7 +548,7 @@ struct ExpenseEditorView: View {
                 guard let url = store.pickExpensePDFs(multiple: false).first else { return }
                 store.expenseSources[draft.id] = url
                 pdf = url
-                let info = ExpensePDFInfo.read(url)
+                let info = store.readExpensePDF(url)
                 if draft.supplier.isEmpty { draft.supplier = info.supplier ?? "" }
                 if draft.amount == 0 { draft.amount = info.total ?? 0 }
                 if draft.vat == 0 { draft.vat = info.vat ?? 0 }
